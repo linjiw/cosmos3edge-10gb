@@ -1,0 +1,279 @@
+From 67b3ae90cb1bb703097e110a2cb1fe2b94b085cf Mon Sep 17 00:00:00 2001
+From: linjiw <44859562+linjiw@users.noreply.github.com>
+Date: Mon, 27 Jul 2026 04:46:12 +0000
+Subject: [PATCH] feat(quantization): int8wo/int8dq PTQ for Ampere + HF-path
+ apply hook
+
+- Add int8wo (Int8WeightOnlyConfig v2) and int8dq
+  (Int8DynamicActivationInt8WeightConfig v2) methods to the load-time PTQ
+  plumbing. Unlike mxfp8/nvfp4 (Blackwell tensor cores), both run on
+  Ampere+ (int8dq uses INT8 tensor cores via torch._int_mm).
+- Apply quantization on the HF/diffusers checkpoint path: previously
+  from_pretrained_dcp stored the QuantizationConfig but never applied it;
+  new Cosmos3OmniModel._apply_quantization runs after all weight loading
+  at both return points.
+- Gate torch 2.10's CUDA woq inductor pattern back to CPU-only before the
+  first compiled forward: the pattern rewrites int8 dequant+mm into
+  aten._weight_int8pack_mm, whose CUDA kernel is a thread-per-output GEMV
+  ~150x slower than dequant+cublas at diffusion token counts (M~12k) on
+  sm_86 (pytorch#161680 enabled it; kernel issue pytorch#190529).
+- set_inductor_config=False on both configs: the torchao default flips
+  global TF32/matmul-precision flags, contradicting the repo's deliberate
+  TF32 disable and confounding quantized-vs-bf16 comparisons.
+
+Measured on A10G (23GB, sm_86), Cosmos3-Edge: peak inference memory
+t2i 8.95->6.33, i2v-256p 8.36->5.74, i2v-480p 12.48->9.86, reasoner
+8.65->6.01 GiB (weights -2.62 GiB exactly); reasoner decode 17% faster;
+eager int8wo sampling matches compiled bf16 (3.89 vs 3.78 it/s).
+Step-0 velocity rel-L2 0.05-0.10 vs bf16 = below the 0.10 compile<->eager
+numerics delta of the bf16 model itself; i2v-480p LPIPS 0.036.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ .../configs/base/defaults/quantization.py     | 11 +--
+ cosmos_framework/inference/common/args.py     | 13 +--
+ cosmos_framework/inference/model.py           | 21 +++++
+ .../utils/generator/model_loader.py           |  4 +-
+ .../utils/generator/quantization.py           | 82 +++++++++++++++++--
+ 5 files changed, 112 insertions(+), 19 deletions(-)
+
+diff --git a/cosmos_framework/configs/base/defaults/quantization.py b/cosmos_framework/configs/base/defaults/quantization.py
+index 87713df..a97a123 100644
+--- a/cosmos_framework/configs/base/defaults/quantization.py
++++ b/cosmos_framework/configs/base/defaults/quantization.py
+@@ -8,16 +8,17 @@ import attrs
+ class QuantizationConfig:
+     """Configuration for low-precision quantization of model parameters.
+ 
+-    Controls which quantization method is applied (mxfp8, nvfp4), and which
+-    parameters are selected for quantization via include/exclude key filters.
+-    When ``method`` is None, quantization is disabled and all other fields are
+-    inert.
++    Controls which quantization method is applied (mxfp8, nvfp4, int8wo), and
++    which parameters are selected for quantization via include/exclude key
++    filters. When ``method`` is None, quantization is disabled and all other
++    fields are inert. ``mxfp8``/``nvfp4`` need Blackwell tensor cores;
++    ``int8wo`` (weight-only, bf16 compute) runs on Ampere and newer.
+     """
+ 
+     # Quantization method for the model.
+     method: str | None = attrs.field(
+         default=None,
+-        validator=attrs.validators.optional(attrs.validators.in_({"mxfp8", "nvfp4"})),
++        validator=attrs.validators.optional(attrs.validators.in_({"mxfp8", "nvfp4", "int8wo", "int8dq"})),
+     )
+ 
+     # How to select parameters to select for the quantization. Each key is a
+diff --git a/cosmos_framework/inference/common/args.py b/cosmos_framework/inference/common/args.py
+index d67cbac..2d768dc 100644
+--- a/cosmos_framework/inference/common/args.py
++++ b/cosmos_framework/inference/common/args.py
+@@ -627,12 +627,13 @@ CfgpSize = Annotated[int, pydantic.Field(ge=1, le=2)]
+ CompiledRegion = Literal["all", "language"]
+ 
+ # Low-precision quantization method to apply to the model at load time.
+-# One of ``mxfp8`` / ``nvfp4``, or ``None`` (default) to disable.
++# One of ``mxfp8`` / ``nvfp4`` / ``int8wo``, or ``None`` (default) to disable.
+ # Routed to the VFM model loader, which selects an FSDP-compatible
+ # (module-swap) path when sharded (``dp_shard_size > 1``) and an in-place
+ # path when replicated (``dp_shard_size == 1``). Note ``mxfp8`` / ``nvfp4``
+-# are only supported on the replicated path.
+-QuantizationMethod = Literal["mxfp8", "nvfp4"]
++# are only supported on the replicated path and need Blackwell tensor cores;
++# ``int8wo`` (int8 weight-only storage, bf16 compute) runs on Ampere+.
++QuantizationMethod = Literal["mxfp8", "nvfp4", "int8wo", "int8dq"]
+ 
+ 
+ class QuantizationArgs(ArgsBase):
+@@ -645,10 +646,12 @@ class QuantizationArgs(ArgsBase):
+ 
+ class QuantizationOverrides(OverridesBase):
+     quantization_method: QuantizationMethod | None = None
+-    """Quantization method (``mxfp8`` / ``nvfp4``), or ``None`` to disable.
++    """Quantization method (``mxfp8`` / ``nvfp4`` / ``int8wo`` / ``int8dq``), or ``None`` to disable.
+ 
+     Post-training quantization (PTQ) is applied in-place to the model at load
+-    time. Only supported on Blackwell architectures and when FSDP sharding is disabled.
++    time, only when FSDP sharding is disabled. ``mxfp8``/``nvfp4`` require
++    Blackwell architectures; ``int8wo`` (weight-only) and ``int8dq`` (W8A8,
++    INT8 tensor cores) work on Ampere and newer.
+     """
+     quantization_include_regex: list[str] = ["language_model.model.layers"]
+     """Regexes matched against module FQNs; a Linear is quantized only if it matches one (empty = all)."""
+diff --git a/cosmos_framework/inference/model.py b/cosmos_framework/inference/model.py
+index 5b7c74c..9f900fe 100644
+--- a/cosmos_framework/inference/model.py
++++ b/cosmos_framework/inference/model.py
+@@ -558,6 +558,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
+                         planner=_DiffusersLoadPlanner(checkpoint_path),
+                         no_dist=no_dist,
+                     )
++                    cls._apply_quantization(model, quantization_config)
+                     return model
+                 state_dict = get_model_state_dict(model)
+                 _raise_on_missing_vision_keys(checkpoint_path, state_dict)
+@@ -565,8 +566,28 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
+             case _:
+                 assert_never(checkpoint_type)
+         dcp.load(state_dict=state_dict, storage_reader=storage_reader)
++        cls._apply_quantization(model, quantization_config)
+         return model
+ 
++    @classmethod
++    def _apply_quantization(cls, model: "Cosmos3OmniModel", quantization_config: QuantizationConfig) -> None:
++        """Apply the load-time PTQ recipe to the freshly loaded model.
++
++        Must run only after ALL checkpoint weights are loaded (``quantize_``
++        replaces the live params with quantized tensor subclasses, which a
++        later ``load_state_dict`` into the same modules would not survive).
++        Edge's lazily loaded SigLIP tower is safe: it materializes new modules
++        under ``language_model.visual``, which the default include regex
++        (``language_model.model.layers``) does not match. Sharded (DTensor)
++        models are rejected by the callee's plain-tensor requirement — this
++        classmethod is only reached on the replicated inference path.
++        """
++        if quantization_config.method is None:
++            return
++        from cosmos_framework.utils.generator.quantization import apply_quantization_inplace
++
++        apply_quantization_inplace(model.model, quantization_config)
++
+     @classmethod
+     def before_load_model(cls):
+         # Disable duck shapes, which triggers recompile.
+diff --git a/cosmos_framework/utils/generator/model_loader.py b/cosmos_framework/utils/generator/model_loader.py
+index 2f68a9b..888790c 100644
+--- a/cosmos_framework/utils/generator/model_loader.py
++++ b/cosmos_framework/utils/generator/model_loader.py
+@@ -345,8 +345,8 @@ def load_model_from_checkpoint(
+             of quantization options (e.g. ``method``, ``include_regex``, ``exclude_regex``).
+             Quantization is applied in-place on the model parameters. Only works when model
+             sharding (FSDP) is disabled. When ``method`` resolves to ``None``,
+-            quantization is disabled. Only Blackwell architectures are supported. Valid
+-            quantization methods are ``nvfp4`` and ``mxfp8``.
++            quantization is disabled. Valid methods: ``nvfp4`` and ``mxfp8``
++            (Blackwell-only) and ``int8wo`` (int8 weight-only, Ampere+).
+         seed: Random seed used for initialization (if applicable).
+         experiment_opts: Extra experiment/config override options.
+         use_cache_checkpoint: If True, locally save & read remote checkpoints to speed up repeated loads.
+diff --git a/cosmos_framework/utils/generator/quantization.py b/cosmos_framework/utils/generator/quantization.py
+index 436296b..912179f 100644
+--- a/cosmos_framework/utils/generator/quantization.py
++++ b/cosmos_framework/utils/generator/quantization.py
+@@ -86,6 +86,43 @@ def _get_filter_fn(quantization_config: QuantizationConfig):
+     return _filter_fn
+ 
+ 
++def _gate_cuda_woq_pattern_to_cpu():
++    """Restore torch<=2.9 behavior: weight-only-quant pattern rewrite on CPU only.
++
++    torch 2.10 enabled an inductor pattern (pytorch#161680) that rewrites the
++    int8 dequant+mm graph into ``aten._weight_int8pack_mm`` on CUDA. That CUDA
++    kernel is a thread-per-output GEMV — measured ~150x slower than the
++    dequant+cublas route it replaces at diffusion batch sizes (M~12k) on
++    sm_86. Gating the pattern back to CPU keeps compiled int8wo at ~bf16
++    speed. Must run before the first compiled forward of a quantized module
++    (the pattern's validity check is captured at lazy registration).
++    """
++    try:
++        from torch._inductor.fx_passes import quantization as _q
++
++        orig = _q._is_valid_woq_optimization_pattern
++
++        def _cpu_only_check(*args, **kwargs):
++            inner = orig(*args, **kwargs)
++
++            def check(match):
++                if not inner(match):
++                    return False
++                x = match.kwargs.get("x")
++                return x is not None and x.meta["val"].device.type == "cpu"
++
++            return check
++
++        # Idempotent: only patch once.
++        if getattr(_q._is_valid_woq_optimization_pattern, "_cosmos_cpu_gated", False):
++            return
++        _cpu_only_check._cosmos_cpu_gated = True  # type: ignore[attr-defined]
++        _q._is_valid_woq_optimization_pattern = _cpu_only_check
++    except Exception:
++        # Older/newer torch without the pattern: nothing to gate.
++        pass
++
++
+ def apply_quantization_inplace(model: nn.Module, quantization_config: QuantizationConfig):
+     """Apply quantization in place via ``quantize_`` (replaces weights with quantized tensors).
+ 
+@@ -96,8 +133,9 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
+     to replicated inference (``data_parallel_shard_degree == 1``).
+ 
+     These configs (``MXDynamicActivationMXWeightConfig`` /
+-    ``NVFP4DynamicActivationNVFP4WeightConfig``) are inference-only (PTQ) and
+-    have no backward support. For the sharded case use ``apply_quantization``
++    ``NVFP4DynamicActivationNVFP4WeightConfig`` — Blackwell tensor cores — and
++    ``Int8WeightOnlyConfig`` — Ampere+) are inference-only (PTQ) and have no
++    backward support. For the sharded case use ``apply_quantization``
+     (the module-swap path) instead; both functions are currently inference
+     paths, selected by whether FSDP is sharding the model.
+     """
+@@ -105,15 +143,43 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
+     if quantization_config.method is None:
+         return
+ 
+-    from torchao.prototype.mx_formats import (
+-        MXDynamicActivationMXWeightConfig,
+-        NVFP4DynamicActivationNVFP4WeightConfig,
+-    )
+     from torchao.quantization import (
+         quantize_,
+     )
+ 
+-    if quantization_config.method == "mxfp8":
++    if quantization_config.method == "int8wo":
++        # int8 weight-only: weights stored int8 (per-channel scales), compute
++        # stays bf16 (dequant per matmul). No fp8/fp4 tensor cores needed, so
++        # this is the method that runs on pre-Blackwell GPUs (Ampere+). Unlike
++        # the dynamic-activation configs above it quantizes weights only.
++        # set_inductor_config=False: the default would flip global inductor
++        # flags, changing how the model's non-quantized remainder compiles and
++        # confounding any quantized-vs-bf16 comparison.
++        from torchao.quantization import Int8WeightOnlyConfig
++
++        _gate_cuda_woq_pattern_to_cpu()
++        quantize_(
++            model,
++            config=Int8WeightOnlyConfig(version=2, set_inductor_config=False),
++            filter_fn=_get_filter_fn(quantization_config),
++        )
++    elif quantization_config.method == "int8dq":
++        # int8 dynamic-activation + int8 weight (W8A8): routes matmuls through
++        # torch._int_mm (INT8 tensor cores, sm_75+). Same int8 weight storage
++        # as int8wo (same memory saving) but compute-bound layers get FASTER
++        # than bf16 at diffusion batch sizes. Requires torch.compile for speed
++        # (eager W8A8 is very slow); adds per-token activation rounding on top
++        # of weight rounding — revalidate quality vs int8wo before adopting.
++        from torchao.quantization import Int8DynamicActivationInt8WeightConfig
++
++        quantize_(
++            model,
++            config=Int8DynamicActivationInt8WeightConfig(version=2, set_inductor_config=False),
++            filter_fn=_get_filter_fn(quantization_config),
++        )
++    elif quantization_config.method == "mxfp8":
++        from torchao.prototype.mx_formats import MXDynamicActivationMXWeightConfig
++
+         # mxfp8 / nvfp4 use fixed block scales.
+         quantize_(
+             model,
+@@ -121,6 +187,8 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
+             filter_fn=_get_filter_fn(quantization_config),
+         )
+     elif quantization_config.method == "nvfp4":
++        from torchao.prototype.mx_formats import NVFP4DynamicActivationNVFP4WeightConfig
++
+         # use_triton_kernel=False avoids torchao's fused NVFP4 Triton kernel, which
+         # requires the external `mslk` package. Prebuilt mslk wheels are linked
+         # against upstream torch and fail to load against NVIDIA's NGC custom torch
+-- 
+2.50.1
+

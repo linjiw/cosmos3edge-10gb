@@ -1,0 +1,25 @@
+{
+ "i2v_256": {
+  "frames": 189,
+  "psnr_mean": Infinity,
+  "psnr_min": 22.39,
+  "lpips_mean": 0.0398,
+  "lpips_max": 0.0625
+ },
+ "i2v_480": {
+  "frames": 189,
+  "psnr_mean": Infinity,
+  "psnr_min": 26.73,
+  "lpips_mean": 0.0361,
+  "lpips_max": 0.0534
+ },
+ "reasoner": {
+  "exact_match": false,
+  "ref_chars": 4228,
+  "test_chars": 2378
+ },
+ "t2i": {
+  "psnr": 20.14,
+  "lpips": 0.1793
+ }
+}

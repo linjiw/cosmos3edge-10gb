@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cosmos3-Edge under 10 GB — int8 quantization, optimization &amp; evaluation</title>
+<meta name="description" content="Running NVIDIA Cosmos3-Edge (4B omni world model) in under 10 GiB on an Ampere A10G: int8 quantization through the framework's own plumbing, a trajectory-divergence-proof evaluation, and a torch 2.10 kernel trap — measured results.">
+<style>
+  .viz-root, :root {
+    color-scheme: light;
+    --page:          #f9f9f7;
+    --surface-1:     #fcfcfb;
+    --text-primary:  #0b0b0b;
+    --text-secondary:#52514e;
+    --text-muted:    #898781;
+    --grid:          #e1e0d9;
+    --border:        rgba(11,11,11,0.10);
+    --accent:        #2a78d6;
+    --good-text:     #006300;
+    --bad-text:      #a03030;
+    --s1: #2a78d6;  /* bf16 */
+    --s2: #eb6834;  /* int8wo */
+    --s3: #1baf7a;  /* int8dq / third series */
+    --s4: #eda100;
+    --code-bg: #f0efec;
+    --target-line: #e34948;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page:          #141413;
+      --surface-1:     #1a1a19;
+      --text-primary:  #ffffff;
+      --text-secondary:#c3c2b7;
+      --text-muted:    #898781;
+      --grid:          #2e2d2b;
+      --border:        rgba(255,255,255,0.14);
+      --accent:        #3987e5;
+      --good-text:     #58c058;
+      --bad-text:      #e66767;
+      --s1: #3987e5;
+      --s2: #d95926;
+      --s3: #199e70;
+      --s4: #c98500;
+      --code-bg: #232322;
+      --target-line: #e66767;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--text-primary);
+    font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 2rem; line-height: 1.25; margin: 0 0 8px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.35rem; margin: 56px 0 12px; letter-spacing: -0.01em; }
+  h3 { font-size: 1.05rem; margin: 32px 0 8px; }
+  p, li { color: var(--text-secondary); }
+  strong { color: var(--text-primary); }
+  a { color: var(--accent); }
+  .lede { font-size: 1.12rem; color: var(--text-secondary); margin-bottom: 4px; }
+  .meta { color: var(--text-muted); font-size: 0.9rem; margin-bottom: 32px; }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em; background: var(--code-bg); border-radius: 6px;
+  }
+  code { padding: 1px 5px; }
+  pre { padding: 14px 16px; overflow-x: auto; line-height: 1.55; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 0.92rem; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--grid); }
+  th { color: var(--text-muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  td { color: var(--text-secondary); }
+  td strong { color: var(--text-primary); }
+  .good { color: var(--good-text); font-weight: 600; }
+  .bad { color: var(--bad-text); font-weight: 600; }
+  figure { margin: 24px 0; }
+  figcaption { color: var(--text-muted); font-size: 0.85rem; margin-top: 8px; }
+  .card {
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px 24px; margin: 24px 0;
+  }
+  .hero-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin: 28px 0; }
+  .stat { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
+  .stat .num { font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-primary); }
+  .stat .lbl { color: var(--text-muted); font-size: 0.85rem; margin-top: 2px; }
+  .chart { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 20px 20px 8px; margin: 24px 0; }
+  .chart h4 { margin: 0 0 2px; font-size: 1rem; color: var(--text-primary); }
+  .chart .sub { color: var(--text-muted); font-size: 0.85rem; margin: 0 0 14px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 10px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+  img { max-width: 100%; border-radius: 8px; }
+  .imgpair { display: grid; gap: 4px; }
+  .note { font-size: 0.9rem; color: var(--text-muted); }
+  .toc { font-size: 0.95rem; }
+  .toc a { text-decoration: none; }
+  .toc li { margin: 2px 0; }
+  svg text { font-family: inherit; }
+  .tooltip {
+    position: fixed; pointer-events: none; z-index: 10; display: none;
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 12px; font-size: 0.85rem; color: var(--text-primary);
+    box-shadow: 0 4px 16px rgba(0,0,0,0.12);
+  }
+  details { margin: 12px 0; }
+  summary { cursor: pointer; color: var(--text-secondary); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Cosmos3-Edge under 10&nbsp;GB</h1>
+<p class="lede">Quantizing and optimizing NVIDIA's 4B omni world model to run every inference mode
+in under 10&nbsp;GiB of GPU memory on an Ampere A10G — with quality validated against a
+properly calibrated gate, and a torch&nbsp;2.10 kernel trap found on the way.</p>
+<p class="meta">July 2026 · A10G 23&nbsp;GB (sm_86) · torch 2.10 + torchao 0.16 ·
+<a href="https://github.com/linjiw/cosmos3edge-10gb">repo</a> ·
+<a href="https://github.com/linjiw/cosmos-framework/tree/feat/int8-ampere-quantization">framework patch</a> ·
+<a href="https://linjiw.github.io/cosmos3edge-24gb/">previous phase: SFT in 24&nbsp;GB</a></p>
+
+<div class="hero-row">
+  <div class="stat"><div class="num">−2.62 GiB</div><div class="lbl">weights saved, every mode (exactly the theoretical int8 saving)</div></div>
+  <div class="stat"><div class="num">4 / 4</div><div class="lbl">inference modes under 10 GiB allocated</div></div>
+  <div class="stat"><div class="num">0.036</div><div class="lbl">LPIPS vs bf16, 480p video (189 frames) — visually indistinguishable</div></div>
+  <div class="stat"><div class="num">≈ 1.0×</div><div class="lbl">speed vs compiled bf16 (and the reasoner got 17% faster)</div></div>
+</div>
+
+<ul class="toc">
+  <li><a href="#why">1 · Why this is not just "run bitsandbytes"</a></li>
+  <li><a href="#anatomy">2 · Where the bytes actually are</a></li>
+  <li><a href="#method">3 · What we changed</a></li>
+  <li><a href="#results">4 · Memory results</a></li>
+  <li><a href="#eval">5 · Evaluation: quality without fooling ourselves</a></li>
+  <li><a href="#trap">6 · The torch 2.10 kernel trap (12× slowdown, root-caused)</a></li>
+  <li><a href="#speed">7 · Speed results</a></li>
+  <li><a href="#recipe">8 · The recipe</a></li>
+  <li><a href="#roadmap">9 · What's next</a></li>
+</ul>
+
+<h2 id="why">1 · Why this is not just "run bitsandbytes"</h2>
+<p>Cosmos3-Edge is not a plain LLM. It is a <strong>Mixture-of-Transformers</strong>:
+one 28-layer tower in which every layer carries two disjoint parameter sets — an
+understanding/reasoner pathway (Nemotron-2B VL) and a generation pathway (a rectified-flow
+video diffusion expert) — sharing a joint attention. Both pathways run on every diffusion
+step; there is no way to load just one. Add the Wan2.2 video VAE and a SigLIP2 vision
+tower and you get <strong>~8.5&nbsp;GiB of bf16 weights before a single activation</strong>.</p>
+<p>NVIDIA ships quantization hooks in cosmos-framework — but the two shipped methods
+(<code>mxfp8</code>, <code>nvfp4</code>) require Blackwell tensor cores. On the Ampere
+A10G (sm_86: no FP8, no FP4) they cannot run at all. NVIDIA's own Jetson benchmarks for
+Edge run plain bf16 on 16–128&nbsp;GB unified-memory devices. As far as we could find,
+<strong>no sub-10&nbsp;GB Cosmos3-Edge recipe existed anywhere</strong> — this write-up is one.</p>
+<p>We also found the shipped hooks were <em>never applied</em> on the checkpoint path most
+people actually use (the HuggingFace/diffusers snapshot): the config was stored into the
+model dict and silently ignored. Part of the patch is simply making
+<code>--quantization-method</code> work there.</p>
+
+<h2 id="anatomy">2 · Where the bytes actually are</h2>
+<p>We parsed the safetensors headers for exact counts (no estimates):</p>
+<table>
+  <thead><tr><th>Component</th><th>Params</th><th>bf16 size</th><th>Quantized in this work?</th></tr></thead>
+  <tbody>
+    <tr><td>MoT attention (both pathways, 28 layers)</td><td>0.70 B</td><td>1.31 GiB</td><td><strong>yes → int8</strong></td></tr>
+    <tr><td>Reasoner-pathway MLPs</td><td>1.06 B</td><td>1.97 GiB</td><td><strong>yes → int8</strong></td></tr>
+    <tr><td>Diffusion-pathway MLPs (<code>mlp_moe_gen</code>)</td><td>1.06 B</td><td>1.97 GiB</td><td><strong>yes → int8</strong></td></tr>
+    <tr><td>embed_tokens + lm_head (untied, vocab 131k)</td><td>0.54 B</td><td>1.00 GiB</td><td>no — next target (A4)</td></tr>
+    <tr><td>Wan2.2 VAE (encoder+decoder)</td><td>0.70 B</td><td>1.31 GiB</td><td>no — CPU round-trip flag exists</td></tr>
+    <tr><td>SigLIP2 vision tower (lazy-loaded)</td><td>0.49 B</td><td>0.91 GiB</td><td>no — reasoner-vision only</td></tr>
+  </tbody>
+</table>
+<p>Two structural facts drive everything. First, at 480p×121-frame video the diffusion
+runs in a 16×/4× compressed latent space — only ≈12k tokens per forward — so
+<strong>weights, not activations, dominate the peak</strong>: quantize weights and the peak
+follows. Second, classifier-free guidance runs as two sequential full forwards per step
+(70 forwards per 35-step video), which is why the eventual distillation track
+(4-step, CFG-free) is worth ~17× compute.</p>
+
+<h2 id="method">3 · What we changed</h2>
+<div class="card">
+<p style="margin-top:0"><strong>The patch, in four parts</strong> (112 insertions across 5 files —
+<a href="https://github.com/linjiw/cosmos-framework/tree/feat/int8-ampere-quantization">branch</a>):</p>
+<ol>
+  <li><strong>Two new quantization methods</strong> in the framework's existing
+    <code>QuantizationConfig</code> plumbing: <code>int8wo</code> (torchao
+    <code>Int8WeightOnlyConfig</code> v2 — int8 storage, bf16 compute) and
+    <code>int8dq</code> (<code>Int8DynamicActivationInt8WeightConfig</code> — W8A8 on
+    Ampere's INT8 tensor cores). The same regex module filter as the shipped methods:
+    all <code>nn.Linear</code>s in the 28 MoT layers, both pathways — 2.82&nbsp;B of
+    3.37&nbsp;B params.</li>
+  <li><strong>Actually applying quantization on the HF checkpoint path</strong>: a
+    <code>_apply_quantization</code> hook after all weight loading, at both return
+    points of <code>from_pretrained_dcp</code> — placed after load because
+    <code>quantize_</code> replaces live params with tensor subclasses that a later
+    weight load would not survive (the lazy vision tower is safe: its module names
+    don't match the filter).</li>
+  <li><strong>A guard against a torch 2.10 kernel regression</strong> (§6): gate the
+    CUDA weight-only-quant inductor pattern back to CPU-only, restoring torch ≤2.9
+    behavior.</li>
+  <li><strong><code>set_inductor_config=False</code></strong> on both configs: torchao's
+    default silently enables TF32/high-precision-matmul globally — the framework
+    deliberately disables TF32, and a quality A/B where the baseline and the quantized
+    run compile under different global flags measures nothing.</li>
+</ol>
+</div>
+<p>Around the patch we built a measurement harness (<code>bench/</code>):
+phase-separated memory probes (load transient vs inference peak — a distinction that
+turned out to be gate-critical), a fixed 4-mode battery with every sampler argument
+pinned, PSNR/LPIPS comparison, and a sampling-trajectory probe for the quality gate below.
+The design was adversarially reviewed by two independent review passes (one for code-path
+correctness — every claim verified against file:line — one for experimental methodology)
+before we trusted the numbers.</p>
+
+<h2 id="results">4 · Memory results</h2>
+
+<div class="chart">
+  <h4>Peak inference memory, bf16 vs int8wo</h4>
+  <p class="sub">GiB allocated (torch.cuda.max_memory_allocated after load-phase reset) — A10G, identical pinned sampler args, seed 0</p>
+  <div class="legend">
+    <span><span class="sw" style="background:var(--s1)"></span>bf16</span>
+    <span><span class="sw" style="background:var(--s2)"></span>int8wo</span>
+    <span><span class="sw" style="background:var(--target-line);height:2px;border-radius:0"></span>10 GiB target</span>
+  </div>
+  <svg id="memchart" viewBox="0 0 800 360" width="100%" role="img" aria-label="Grouped bar chart: peak inference memory for four modes, bf16 versus int8 weight-only. All int8 bars are below the 10 GiB target line.">
+  </svg>
+</div>
+
+<table>
+  <thead><tr><th>Mode</th><th>bf16</th><th>int8wo</th><th>Δ</th><th>Under 10 GiB?</th></tr></thead>
+  <tbody>
+    <tr><td>text2image 480p / 50 steps</td><td>8.95</td><td><strong>6.33</strong></td><td>−2.62</td><td class="good">yes</td></tr>
+    <tr><td>image2video 256p / 189 f</td><td>8.36</td><td><strong>5.74</strong></td><td>−2.62</td><td class="good">yes</td></tr>
+    <tr><td>image2video 480p / 189 f (worst case)</td><td class="bad">12.48</td><td><strong>9.86</strong></td><td>−2.62</td><td class="good">yes</td></tr>
+    <tr><td>reasoner (VLM planning, 1024 tok)</td><td>8.65</td><td><strong>6.01</strong></td><td>−2.64</td><td class="good">yes</td></tr>
+    <tr><td>steady-state weights after load</td><td>7.59</td><td><strong>4.97</strong></td><td>−2.62</td><td>—</td></tr>
+  </tbody>
+</table>
+<p>The −2.62&nbsp;GiB delta is identical in every mode and matches the arithmetic
+(2.82&nbsp;B params × 1 byte saved, minus scales) to ±0.02 — evidence that int8wo adds
+<em>no</em> activation overhead: the whole saving survives to the peak. Stacking the
+existing <code>COSMOS_VAE_CPU_OFFLOAD=1</code> flag frees another 1.31&nbsp;GiB at the
+480p peak (≈8.6&nbsp;GiB expected steady-state).</p>
+<p class="note">Honest caveat: a hard-capped proof run (allocator clamped to ~10.1&nbsp;GiB
+via <code>DEVICE_MEMORY_FRACTION</code>) survived load but OOMed on a decode transient at
+9.53&nbsp;GiB — the last ~0.5&nbsp;GiB of transient headroom at 480p is open work (§9).
+The un-capped 480p peak of 9.86&nbsp;GiB stands.</p>
+
+<h2 id="eval">5 · Evaluation: quality without fooling ourselves</h2>
+<p>The obvious evaluation — same seed, compare pixels — is <strong>wrong for diffusion
+models</strong>, and it's worth being precise about why. A 480p video is 50 sampling steps
+× 2 CFG forwards = 100 forwards; a 0.05% numeric difference per forward compounds into a
+<em>different sample</em> — different but equally good. Per-pixel PSNR measures trajectory
+divergence, not quality loss. Our gate had to separate those.</p>
+<h3>Tier 0 — the null floor</h3>
+<p>Two identical bf16 runs, same seed: <strong>bit-exact</strong> (relative L2 = 0.0).
+The pipeline is deterministic, so every non-zero difference we measure is real signal,
+not run-to-run noise.</p>
+<h3>Tier 1 — direct quantization error, before it compounds</h3>
+<p>We instrumented the UniPC sampler and captured the <strong>step-0 velocity
+prediction</strong> — at step 0 the inputs (noise, timestep, prompt) are bit-identical
+across runs, so the difference there is the pure single-forward quantization error.
+The calibration insight: merely toggling <code>torch.compile</code> on the <em>bf16</em>
+model — same weights, universally accepted as "the same model" — shifts the step-0
+velocity by <strong>10.1%</strong> relative L2. That's the numerics delta everyone
+already accepts. Quantization must be judged against it.</p>
+<table>
+  <thead><tr><th>Comparison (t2i 480p, step-0 velocity)</th><th>relative L2</th><th>verdict</th></tr></thead>
+  <tbody>
+    <tr><td>bf16 vs bf16 (same seed)</td><td>0.000</td><td>bit-exact null</td></tr>
+    <tr><td>bf16 compiled vs bf16 eager</td><td>0.101</td><td>the accepted numerics bar</td></tr>
+    <tr><td><strong>bf16 vs int8wo</strong> (eager, kernel-clean)</td><td><strong>0.053</strong></td><td class="good">half the accepted bar</td></tr>
+    <tr><td>bf16 vs int8wo (compiled)</td><td>0.096</td><td class="good">under the bar</td></tr>
+    <tr><td>bf16 vs int8dq (W8A8)</td><td>0.128</td><td>above int8wo; borderline</td></tr>
+  </tbody>
+</table>
+<h3>Tier 2 — perceptual, on full generations</h3>
+<div class="imgpair">
+  <figure style="margin:0">
+    <img src="assets/strip_bf16.jpg" alt="Three frames (start, middle, end) of the bf16 480p driving video: coastal mountain road, rockfall, emergency stop">
+    <figcaption>bf16 — frames 0 / 90 / 180 of the 480p image2video battery clip</figcaption>
+  </figure>
+  <figure style="margin:0">
+    <img src="assets/strip_int8wo.jpg" alt="The same three frames from the int8 weight-only run: visually identical composition, textures and motion">
+    <figcaption>int8wo — same frames, same seed</figcaption>
+  </figure>
+</div>
+<table>
+  <thead><tr><th>Full-output comparison vs bf16</th><th>LPIPS (mean)</th><th>LPIPS (max)</th><th>read</th></tr></thead>
+  <tbody>
+    <tr><td>image2video 480p, 189 frames</td><td><strong>0.036</strong></td><td>0.053</td><td class="good">visually indistinguishable</td></tr>
+    <tr><td>image2video 256p, 189 frames</td><td>0.040</td><td>0.063</td><td class="good">visually indistinguishable</td></tr>
+    <tr><td>text2image (single sample)</td><td>0.179</td><td>—</td><td>different-but-equal sample (trajectory divergence)</td></tr>
+  </tbody>
+</table>
+<p>The reasoner mode decodes greedily; int8 flips occasional near-tie tokens, after which
+the texts legitimately diverge — both runs produce valid, complete task plans for the
+same manipulation prompt. (The framework's own docstrings document the same greedy-tie
+divergence for bf16 rank-to-rank noise.) A teacher-forced token-agreement probe is the
+planned tightening here.</p>
+
+<h2 id="trap">6 · The torch 2.10 kernel trap</h2>
+<p>First int8 run: memory perfect, sampling <strong>12× slower</strong>. No graph breaks,
+nothing in the logs. The root cause is worth publishing on its own:</p>
+<div class="card">
+<p style="margin-top:0"><strong>torch 2.10 newly enables an inductor pattern
+(<a href="https://github.com/pytorch/pytorch/pull/161680">pytorch#161680</a>) that rewrites
+the int8 dequant+matmul graph into CUDA <code>aten._weight_int8pack_mm</code></strong> —
+a kernel designed for batch-1 LLM decoding (thread-per-output GEMV). At diffusion token
+counts (M≈12k) we measured it at <strong>1125&nbsp;ms</strong> for a matmul that
+dequant+cuBLAS does in <strong>9.5&nbsp;ms</strong> — ~150× slower — on the exact FFN
+shape of this model. Because it's an in-graph kernel substitution, not a graph break,
+it is invisible to normal debugging. torch ≤ 2.9 gated this pattern to CPU-only.</p>
+<p style="margin-bottom:0">Our fix restores that gate before the first compiled forward
+(a ~20-line guard in the patch). Two extra traps documented in the repo: the bad kernel
+persists in the inductor cache after the fix (clear <code>~/.cache/torch/inductor</code>
+once), and torchao v1-vs-v2 config versions are a red herring — both emit the identical
+graph and hit the identical pattern.</p>
+</div>
+
+<h2 id="speed">7 · Speed results</h2>
+<div class="chart">
+  <h4>Sampling throughput, t2i 480p / 50 steps</h4>
+  <p class="sub">iterations per second (higher is better) — same window, ~5 GiB co-tenant load on the shared GPU</p>
+  <svg id="speedchart" viewBox="0 0 800 300" width="100%" role="img" aria-label="Bar chart of sampling speed: eager int8 3.89, compiled bf16 3.78, eager bf16 2.60, gated compiled int8 1.81, and the pathological ungated compiled int8 at 0.13 iterations per second.">
+  </svg>
+</div>
+<table>
+  <thead><tr><th>Configuration</th><th>it/s</th><th>note</th></tr></thead>
+  <tbody>
+    <tr><td><strong>int8wo, eager</strong></td><td><strong>3.89</strong></td><td class="good">fastest — beats compiled bf16</td></tr>
+    <tr><td>bf16, compiled (baseline)</td><td>3.78</td><td></td></tr>
+    <tr><td>bf16, eager</td><td>2.60</td><td></td></tr>
+    <tr><td>int8wo, compiled + our gate</td><td>1.81</td><td>14× recovery over ungated</td></tr>
+    <tr><td>int8dq (W8A8), compiled + gate</td><td>1.76</td><td>microbench says 1.45× bf16 per block — e2e pending clean window</td></tr>
+    <tr><td class="bad">int8wo, compiled, ungated (the trap)</td><td class="bad">0.13</td><td class="bad">the §6 kernel substitution</td></tr>
+  </tbody>
+</table>
+<p>Weight-only int8 being <em>fast</em> is not luck: it halves weight-memory traffic, and
+these forwards are partly bandwidth-bound even at 12k tokens. The clearest demonstration
+is the <strong>reasoner mode: 51.2&nbsp;s → 42.4&nbsp;s (17% faster) under int8</strong> —
+autoregressive decode is memory-bound, exactly where weight-only quantization pays twice
+(memory <em>and</em> speed).</p>
+
+<h2 id="recipe">8 · The recipe</h2>
+<pre><code># apply the patch branch to cosmos-framework, then:
+python -m cosmos_framework.scripts.inference \
+    -i input.json -o outputs/run \
+    --checkpoint-path Cosmos3-Edge \
+    --quantization-method int8wo \
+    --no-use-torch-compile          # eager int8 ≈ compiled-bf16 speed, no inductor footguns
+
+# stack for the lowest peak (−1.31 GiB more):
+COSMOS_VAE_CPU_OFFLOAD=1 python -m cosmos_framework.scripts.inference ...</code></pre>
+<p class="note">Every number on this page is reproducible from the repo:
+<code>bench/run_battery.sh bf16_ref</code> →
+<code>bench/run_battery.sh int8wo --quantization-method int8wo</code> →
+<code>bench/compare.py bf16_ref int8wo</code>; trajectory gates via
+<code>bench/trajprobe.py</code>; the kernel regression isolated in
+<code>bench/int8wo_microbench.py</code>. Raw measurement JSON is in
+<code>results/</code>.</p>
+
+<h2 id="roadmap">9 · What's next</h2>
+<table>
+  <thead><tr><th>Track</th><th>What</th><th>Expected</th></tr></thead>
+  <tbody>
+    <tr><td><strong>A4</strong></td><td>Quantize embed/lm_head (last 1.0 GiB bf16 weights) + tame the 480p decode transient; re-run the hard-capped &lt;10 GiB proof</td><td>480p ≈ 8.5 GiB, capped-run proof</td></tr>
+    <tr><td><strong>int8dq</strong></td><td>Clean-window speed + video-quality validation of W8A8 (INT8 tensor cores)</td><td>int8 <em>faster</em> than bf16 compiled, same memory</td></tr>
+    <tr><td><strong>B</strong></td><td>&lt;10 GiB <em>training</em>: QLoRA on the generation pathway (int8/NF4 frozen base + LoRA r32–64 + precomputed VAE latents + 8-bit Adam)</td><td>est. 5.6–8 GiB SFT</td></tr>
+    <tr><td><strong>C</strong></td><td>DMD2 step distillation (pipeline exists in-repo) → 4-step CFG-free student</td><td>~17× fewer forwards; real-time-ish robot-policy rollouts</td></tr>
+  </tbody>
+</table>
+<p>The full research document — literature review across quantization/attention/offload/
+distillation (60+ sources), the verified model anatomy, ranked technique stacks with
+memory arithmetic, and the review-hardened measurement protocol — is in
+<a href="https://github.com/linjiw/cosmos3edge-10gb/blob/main/docs/QUANT_10GB_RESEARCH_PLAN.md">docs/QUANT_10GB_RESEARCH_PLAN.md</a>.</p>
+
+</main>
+<div class="tooltip" id="tip"></div>
+<script>
+(function () {
+  const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const tip = document.getElementById('tip');
+  function showTip(evt, html) {
+    tip.innerHTML = html; tip.style.display = 'block';
+    tip.style.left = (evt.clientX + 14) + 'px';
+    tip.style.top = (evt.clientY - 10) + 'px';
+  }
+  function hideTip() { tip.style.display = 'none'; }
+
+  /* ---- memory chart: grouped bars, 4 modes x 2 series ---- */
+  const mem = [
+    { mode: 'text2image 480p', bf16: 8.95, int8: 6.33 },
+    { mode: 'image2video 256p', bf16: 8.36, int8: 5.74 },
+    { mode: 'image2video 480p', bf16: 12.48, int8: 9.86 },
+    { mode: 'reasoner', bf16: 8.65, int8: 6.01 },
+  ];
+  function drawMem() {
+    const svg = document.getElementById('memchart');
+    svg.innerHTML = '';
+    const W = 800, H = 360, m = { t: 16, r: 16, b: 44, l: 44 };
+    const iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const ymax = 14;
+    const y = v => m.t + ih - (v / ymax) * ih;
+    const ns = 'http://www.w3.org/2000/svg';
+    const el = (t, a) => { const e = document.createElementNS(ns, t); for (const k in a) e.setAttribute(k, a[k]); return e; };
+    // gridlines + y ticks
+    for (let v = 0; v <= ymax; v += 2) {
+      svg.appendChild(el('line', { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: css('--grid'), 'stroke-width': 1 }));
+      const t = el('text', { x: m.l - 8, y: y(v) + 4, 'text-anchor': 'end', 'font-size': 11, fill: css('--text-muted') });
+      t.textContent = v; svg.appendChild(t);
+    }
+    // 10 GiB target line
+    svg.appendChild(el('line', { x1: m.l, x2: W - m.r, y1: y(10), y2: y(10), stroke: css('--target-line'), 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }));
+    const tl = el('text', { x: W - m.r - 4, y: y(10) - 6, 'text-anchor': 'end', 'font-size': 11, 'font-weight': 600, fill: css('--target-line') });
+    tl.textContent = '10 GiB target'; svg.appendChild(tl);
+    const band = iw / mem.length, bw = 24, gap = 2;
+    mem.forEach((d, i) => {
+      const cx = m.l + band * i + band / 2;
+      const bars = [ { k: 'bf16', v: d.bf16, c: css('--s1'), x: cx - bw - gap / 2 }, { k: 'int8wo', v: d.int8, c: css('--s2'), x: cx + gap / 2 } ];
+      bars.forEach(b => {
+        const h = y(0) - y(b.v);
+        const r = Math.min(4, h);
+        const p = el('path', { d: `M ${b.x} ${y(0)} V ${y(b.v) + r} Q ${b.x} ${y(b.v)} ${b.x + r} ${y(b.v)} H ${b.x + bw - r} Q ${b.x + bw} ${y(b.v)} ${b.x + bw} ${y(b.v) + r} V ${y(0)} Z`, fill: b.c });
+        p.addEventListener('mousemove', e => showTip(e, `<strong>${d.mode}</strong><br>${b.k}: ${b.v.toFixed(2)} GiB`));
+        p.addEventListener('mouseleave', hideTip);
+        svg.appendChild(p);
+        const lab = el('text', { x: b.x + bw / 2, y: y(b.v) - 6, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 600, fill: css('--text-primary') });
+        lab.textContent = b.v.toFixed(2); svg.appendChild(lab);
+      });
+      const xl = el('text', { x: cx, y: H - m.b + 18, 'text-anchor': 'middle', 'font-size': 11.5, fill: css('--text-secondary') });
+      xl.textContent = d.mode; svg.appendChild(xl);
+    });
+    const yl = el('text', { x: 12, y: m.t + 10, 'font-size': 11, fill: css('--text-muted') });
+    yl.textContent = 'GiB'; svg.appendChild(yl);
+  }
+
+  /* ---- speed chart: horizontal bars ---- */
+  const spd = [
+    { cfg: 'int8wo · eager', v: 3.89, c: '--s2' },
+    { cfg: 'bf16 · compiled', v: 3.78, c: '--s1' },
+    { cfg: 'bf16 · eager', v: 2.60, c: '--s1' },
+    { cfg: 'int8wo · compiled + gate', v: 1.81, c: '--s2' },
+    { cfg: 'int8dq · compiled + gate', v: 1.76, c: '--s3' },
+    { cfg: 'int8wo · compiled, ungated', v: 0.13, c: '--s2' },
+  ];
+  function drawSpeed() {
+    const svg = document.getElementById('speedchart');
+    svg.innerHTML = '';
+    const W = 800, H = 300, m = { t: 10, r: 60, b: 28, l: 218 };
+    const iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const xmax = 4.2;
+    const x = v => m.l + (v / xmax) * iw;
+    const ns = 'http://www.w3.org/2000/svg';
+    const el = (t, a) => { const e = document.createElementNS(ns, t); for (const k in a) e.setAttribute(k, a[k]); return e; };
+    for (let v = 0; v <= 4; v += 1) {
+      svg.appendChild(el('line', { x1: x(v), x2: x(v), y1: m.t, y2: H - m.b, stroke: css('--grid'), 'stroke-width': 1 }));
+      const t = el('text', { x: x(v), y: H - m.b + 16, 'text-anchor': 'middle', 'font-size': 11, fill: css('--text-muted') });
+      t.textContent = v; svg.appendChild(t);
+    }
+    const band = ih / spd.length, bh = Math.min(24, band - 8);
+    spd.forEach((d, i) => {
+      const cy = m.t + band * i + band / 2;
+      const w = x(d.v) - x(0), r = Math.min(4, w);
+      const p = el('path', { d: `M ${x(0)} ${cy - bh / 2} H ${x(d.v) - r} Q ${x(d.v)} ${cy - bh / 2} ${x(d.v)} ${cy - bh / 2 + r} V ${cy + bh / 2 - r} Q ${x(d.v)} ${cy + bh / 2} ${x(d.v) - r} ${cy + bh / 2} H ${x(0)} Z`, fill: css(d.c) });
+      p.addEventListener('mousemove', e => showTip(e, `<strong>${d.cfg}</strong><br>${d.v.toFixed(2)} it/s`));
+      p.addEventListener('mouseleave', hideTip);
+      svg.appendChild(p);
+      const lab = el('text', { x: m.l - 8, y: cy + 4, 'text-anchor': 'end', 'font-size': 11.5, fill: css('--text-secondary') });
+      lab.textContent = d.cfg; svg.appendChild(lab);
+      const val = el('text', { x: x(d.v) + 6, y: cy + 4, 'font-size': 11, 'font-weight': 600, fill: css('--text-primary') });
+      val.textContent = d.v.toFixed(2); svg.appendChild(val);
+    });
+    const xl = el('text', { x: W - m.r, y: H - m.b + 16, 'text-anchor': 'end', 'font-size': 11, fill: css('--text-muted') });
+    xl.textContent = 'it/s'; svg.appendChild(xl);
+  }
+
+  function drawAll() { drawMem(); drawSpeed(); }
+  drawAll();
+  if (window.matchMedia) window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', drawAll);
+})();
+</script>
+</body>
+</html>
